@@ -3,6 +3,7 @@ from typing import Sequence, Callable, Optional, Union, Protocol
 import re
 
 import torch
+import numpy as np
 
 from qimpy import log, rc
 from qimpy.profiler import StopWatch
@@ -15,7 +16,7 @@ from qimpy.io import (
     cast_tensor,
     CheckpointContext,
 )
-from qimpy.mpi import ProcessGrid
+from qimpy.mpi import ProcessGrid, BufferView
 from .. import Material, fermi
 from . import PackedHermitian, RelaxationTime, Lindblad, Light, PulseB, Spontaneous, Phonon
 
@@ -124,6 +125,11 @@ class AbInitio(Material):
             attrs = data_file.attrs
             spinorial = "spinorial" in attrs and bool(attrs["spinorial"])
             haveL = "haveL" in attrs and bool(attrs["haveL"])
+            haveR = "xi" in data_file
+            self.lattice = torch.from_numpy(attrs.get("R", None)).to(rc.device)
+            if self.rotation is not None:
+                self.lattice = self.rotation.to(self.lattice.dtype) @ self.lattice
+            self.kmesh = attrs.get("kmesh", None)
             if orbital_zeeman is None:
                 useL = haveL
             else:
@@ -146,6 +152,7 @@ class AbInitio(Material):
                 checkpoint_in=checkpoint_in,
                 process_grid=process_grid,
             )
+            self._rho_all_key = self._rho_all = None
 
             if "uniform" in attrs and not attrs["uniform"]:
                 self.uniform = False
@@ -155,8 +162,18 @@ class AbInitio(Material):
             self.k[:] = self.read_scalars(data_file, "k")
             self.E[:] = self.read_scalars(data_file, "E")
             self.P = self.read_vectors(data_file, "P")
+            self.xi = self.read_vectors(data_file, "xi") if haveR else None
             self.S = self.read_vectors(data_file, "S") if spinorial else None
             self.L = self.read_vectors(data_file, "L") if useL else None
+            self.D = self.read_vectors(data_file, "D") if "D" in data_file else None
+            self.kpts_neighbors = torch.as_tensor(
+                data_file["k_neighbors"][..., self.k_division.i_start : self.k_division.i_stop],
+                dtype=torch.long, device=rc.device,
+            ) if "k_neighbors" in data_file else None
+            self.U = torch.as_tensor(
+                data_file["U"][..., self.k_division.i_start : self.k_division.i_stop, :, :],
+                dtype=torch.complex128, device=rc.device,
+            ) if "U" in data_file else None
             watch.stop()
 
             # Apply constant magnetic field, if any:
@@ -236,6 +253,7 @@ class AbInitio(Material):
         match_j = re.compile("j[x-z]$")
         match_jd = re.compile("jd[x-z]$")
         match_S = re.compile("S[x-z]$")
+        match_Sd = re.compile("Sd[x-z]$")
         match_j_S = re.compile("j[x-z]_S[x-z]$")
         match_L = re.compile("L[x-z]$")
         match_j_L = re.compile("j[x-z]_L[x-z]$")
@@ -255,6 +273,12 @@ class AbInitio(Material):
                 if self.S is None:
                     raise InvalidInputException(f"{observable_name = } unavailable")
                 observables.append(self.S[:, dir_name_to_index[observable_name[1]]])
+            elif match_Sd.match(observable_name):
+                Sd = torch.einsum("kibb->kbi", self.S).real
+                S_diag = torch.diag_embed(
+                    Sd[:, :, dir_name_to_index[observable_name[2]]]
+                )
+                observables.append(S_diag)
             elif match_j_S.match(observable_name):
                 if self.S is None:
                     raise InvalidInputException(f"{observable_name = } unavailable")
@@ -382,9 +406,36 @@ class AbInitio(Material):
     ) -> Callable[[torch.Tensor], torch.Tensor]:  # absorbing boundary
         return torch.zeros_like
 
+    def collect_rho(self, rho: torch.Tensor) -> torch.Tensor:
+        """Collect rho from all MPI processes and transpose batch dimension.
+        Batch dimension is put at end for efficient matrix multiplication."""
+        if rho is self._rho_all_key:              # same tensor as the last call: reuse
+            return self._rho_all
+        if self.comm.size == 1:
+            rho_all = torch.einsum("...kab -> kab...", rho)
+        else:
+            nk = self.k_division.n_tot
+            n_bands = self.n_bands
+            batch_shape = rho.shape[:-3]
+            n_batch = int(np.prod(batch_shape))
+            sendbuf = rho.reshape(n_batch, -1).T.contiguous()
+            recvbuf = torch.zeros(
+                (n_batch, nk * n_bands * n_bands), dtype=rho.dtype, device=rc.device
+            )
+            mpi_type = rc.mpi_type[rho.dtype]
+            recv_prev = self.k_division.n_prev * n_bands * n_bands * n_batch
+            self.comm.Allgatherv(
+                (BufferView(sendbuf), np.prod(rho.shape), 0, mpi_type),
+                (BufferView(recvbuf), np.diff(recv_prev), recv_prev[:-1], mpi_type),
+            )
+            rho_all = recvbuf.reshape((nk, n_bands, n_bands) + batch_shape)
+        self._rho_all_key, self._rho_all = rho, rho_all
+        return rho_all
+
     def rho_dot(self, rho: torch.Tensor, t: float, patch_id: int) -> torch.Tensor:
         """Overall drho/dt in interaction picture.
         Input and output rho are in packed (real) form."""
+        self._rho_all_key = self._rho_all = None
         if not self.dynamics_terms:
             return torch.zeros_like(rho)
         watch = StopWatch("AbInitio.rho_dot_pre")

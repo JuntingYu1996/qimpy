@@ -162,34 +162,7 @@ class Phonon(TreeNode):
                 self.P2_eye = self.apply_batched_sparse(
                     (1.0 + 0.0j) * torch.tile(ab_initio.eye_bands[None], (nk, 1, 1))[..., None]
                 )[1]
-                
-                # k1s1list, k2s3list, Plist = [], [], []
-                # for s1 in range(n_bands):
-                #     for s3 in range(n_bands):
-                #         log.info(f"k_{s1}_{s3}")
-                #         kpair_data = h5P[f"k_{s1}_{s3}" if s1 <= s3 else f"k_{s3}_{s1}"]
-                #         P_data = h5P[f"P_{s1}_{s3}" if s1 <= s3 else f"P_{s3}_{s1}"]
-                #         k1_all = torch.from_numpy(
-                #             kpair_data[:, 0 if s1 <= s3 else 1]
-                #         ).to(rc.device)
-                #         sel = torch.where(torch.logical_and(k1_all >= ik_start, k1_all < ik_stop))[0].cpu()
-                #         nkpair = sel.shape[0]
-                #         k1, k2 = torch.from_numpy(kpair_data[sel]).to(rc.device).T[[0,1] if s1 <= s3 else [1,0]]
-                #         k1s1list.append((k1 - ik_start) * n_bands + s1)
-                #         k2s3list.append(k2 * n_bands + s3)
-                #         Plist.append(
-                #             torch.from_numpy(P_data[:, sel]).to(rc.device) if s1 <= s3 else
-                #             torch.from_numpy(P_data[:, sel]).to(rc.device)[[1,0]].swapaxes(-1, -2).conj()
-                #         )
-                # k1s1list, k2s3list, Plist = (
-                #     torch.concatenate(k1s1list, axis=0),
-                #     torch.concatenate(k2s3list, axis=0),
-                #     torch.concatenate(Plist, axis=1)
-                # )
-                # self.k1s1, self.k2s3, self.P = k1s1list, k2s3list, Plist
-                # self.P2_eye = self.apply_batched_sparse(
-                #     (1.0 + 0.0j) * torch.tile(ab_initio.eye_bands[None], (nk, 1, 1))[..., None]
-                # )[1]
+
             else:
                 raise InvalidInputException("Not implemented.")
             self.rho_dot0 = self._calculate(ab_initio.rho0 * (1.0 + 0.0j))
@@ -236,7 +209,7 @@ class Phonon(TreeNode):
         def lindbladP(einsum_path, G1, G2):
             return torch.einsum(
                 einsum_path, G1, G2
-            ).reshape((-1, n_bands_sq, n_bands_sq))
+            )#.reshape((-1, n_bands_sq, n_bands_sq))
 
         # Operate in blocks to reduce working memory:
         cp_ikpair = data_file["ikpair"]
@@ -343,8 +316,8 @@ class Phonon(TreeNode):
                     ) / smearing ** 0.5
                     Gsel = gsel * sqrt_delta
                     Gsq = lindbladP("kac, kbd -> kabcd", Gsel, Gsel.conj())
-                    P[0].index_add_(0, i_pair, wk[jk[sel]] * wm * Gsq)  # P contribution
-                    P[1].index_add_(0, i_pair, wk[jk[sel]] * wp * Gsq)  # Pbar contribution
+                    P[0].index_add_(0, i_pair, ((wk[jk[sel]] * wm)[:, :, None, :, None] * Gsq).reshape((-1, n_bands_sq, n_bands_sq)))  # P contribution
+                    P[1].index_add_(0, i_pair, ((wk[jk[sel]] * wp)[:, :, None, :, None] * Gsq).reshape((-1, n_bands_sq, n_bands_sq)))  # Pbar contribution
                 elif form == "conventional_fast":
                     delta = torch.exp(exp_factor * (dE - omega_sel)**2) / smearing
                     Gsel = delta * gsel
@@ -432,8 +405,8 @@ class Phonon(TreeNode):
                     ) / smearing ** 0.5
                     Gsel = gsel * sqrt_delta
                     Gsq = lindbladP("kca, kdb -> kabcd", Gsel.conj(), Gsel)
-                    P[0].index_add_(0, i_pair, wk[ik[sel]] * wp * Gsq)  # P contribution
-                    P[1].index_add_(0, i_pair, wk[ik[sel]] * wm * Gsq)  # Pbar contribution
+                    P[0].index_add_(0, i_pair, ((wk[ik[sel]] * wp)[:, :, None, :, None] * Gsq).reshape((-1, n_bands_sq, n_bands_sq)))  # P contribution
+                    P[1].index_add_(0, i_pair, ((wk[ik[sel]] * wm)[:, :, None, :, None] * Gsq).reshape((-1, n_bands_sq, n_bands_sq)))  # Pbar contribution
                 elif form == "conventional_fast":
                     delta = torch.exp(exp_factor * (dE - omega_sel)**2) / smearing
                     Gsel = delta * gsel.conj()
@@ -490,6 +463,21 @@ class Phonon(TreeNode):
         )
         self.scale_factor = dict()
 
+        if form in ["conventional", "lindblad"]:
+            from mpi4py import MPI
+            kd = ab_initio.k_division; i0, nkm, nb = kd.i_start, ab_initio.nk_mine, n_bands
+            D = self.P.reshape(2, nkm, nb, nb, nk, nb, nb).diagonal(dim1=2, dim2=3).diagonal(dim1=3, dim2=4).real  # (2,k_mine,k',n,n')
+            km, ib = torch.arange(nkm, device=rc.device)[:, None], torch.arange(nb, device=rc.device)[None, :]
+            D[:, km, km + i0, ib, ib] = 0                                            # drop self term (k',n') = (k,n)
+            f_all = 1 / (torch.exp((cp_E[:, self.bands_sel] - ab_initio.mu) / ab_initio.T) + 1)  # all k (Hartree)
+            imsig = torch.einsum("kKnm,Km->kn", D[0], f_all) + torch.einsum("kKnm,Km->kn", D[1], 1 - f_all)
+            f = f_all[i0:i0 + nkm]; w = f * (1 - f); ok = imsig > 1e-40
+            s = torch.stack([(w * imsig).sum(), w.sum(), (w[ok] * 0.5 / imsig[ok]).sum()]).cpu().numpy()
+            ab_initio.comm.Allreduce(MPI.IN_PLACE, s, op=MPI.SUM)
+            log.info(f"carrier lifetime: rate avg {0.5 / (s[0] / s[1]) / 41.341374:.3f} fs, time avg {s[2] / s[1] / 41.341374:.3f} fs")
+            # np.save(f"imsig_qimpy_rank{ab_initio.comm.rank}.npy",
+            #         np.c_[np.arange(i0, i0 + nkm).repeat(nb), cp_E[i0:i0 + nkm, self.bands_sel].reshape(-1).cpu(), imsig.reshape(-1).cpu()])
+
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
@@ -523,7 +511,8 @@ class Phonon(TreeNode):
         """Internal drho/dt calculation without detailed balance / scaling."""
         eye = self.eye_bands
         if self.form in ["conventional", "lindblad", "conventional_fast", "conventional_sparse"]:
-            rho_all = self._collectT(rho)  # all k
+            # rho_all = self._collectT(rho)  # all k
+            rho_all = self.ab_initio.collect_rho(rho)
         else:
             f_all = self._collect_occ(rho)
         if self.form == "fermi_golden":

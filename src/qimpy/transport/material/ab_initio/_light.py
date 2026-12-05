@@ -14,14 +14,13 @@ class Light(TreeNode):
     ab_initio: material.ab_initio.AbInitio
     coherent: bool  #: Whether term is Coherent or Lindbladian
     gauge: str  #: Gauge: one of velocity or length
-    A0: torch.Tensor  #: Vector potential amplitude
-    E0: torch.Tensor  #: Electric field amplitude
+    A0: torch.Tensor  #: Vector potential or electric field amplitude
     smearing: float  #: Width of Gaussian
     symmetric: bool  #: Whether symmetric lindblad is used
     omega: dict[int, torch.Tensor]  #: light frequency
     t0: dict[int, torch.Tensor]  #: center of Gaussian pulse, if sigma is non-zero
     sigma: dict[int, torch.Tensor]  #: width of Gaussian pulse in time, if non-zero
-    amp_mat: dict[int, torch.Tensor]  #: Amplitude matrix, precomputed A0 . P or E0 . R
+    amp_mat: dict[int, torch.Tensor]  #: Amplitude matrix, precomputed A0 . P or A0 . xi
     plus: dict[int, torch.Tensor]  #: TODO: document
     plus_deg: dict[int, torch.Tensor]  #: TODO: document
     minus: dict[int, torch.Tensor]  #: TODO: document
@@ -36,7 +35,6 @@ class Light(TreeNode):
         coherent: bool = True,
         gauge: str = "velocity",
         A0: Optional[list[complex]] = None,
-        E0: Optional[list[complex]] = None,
         omega: float = 0.0,
         t0: float = 0.0,
         sigma: float = 0.0,
@@ -56,12 +54,8 @@ class Light(TreeNode):
         gauge
             :yaml:`Switch between 'velocity' or 'length' gauge.`
         A0
-            :yaml:`Vector potential amplitude.`
+            :yaml:`Vector potential or electric field amplitude.`
             TODO: specify details about differences in CW vs pulse mode.
-            Exactly one of A0 or E0 must be specified.
-        E0:
-            :yaml:`Electric-field amplitude.`
-            Exactly one of A0 or E0 must be specified.
         omega
             :yaml:`Angular frequency / photon energy of the light.`
         t0
@@ -79,13 +73,18 @@ class Light(TreeNode):
         self.matrix_form = matrix_form
         self.only_diagonal = only_diagonal
 
-        # Get amplitude from A0 or E0:
-        if (A0 is None) == (E0 is None):
-            raise InvalidInputException("Exactly one of A0 and E0 must be specified")
-        if A0 is not None:
-            A0_t = torch.tensor(A0, device=rc.device)
-        else:  # E0 is not None
-            A0_t = torch.tensor(E0, device=rc.device) / omega
+        if gauge not in ["velocity", "length", "length_smooth"]:
+            raise InvalidInputException("Parameter gauge can only be 'velocity', 'length' or 'length_smooth'.")
+
+        if not coherent and gauge.startswith("length"):
+            raise InvalidInputException("Length gauge for incoherent light not implemented.")
+
+        if gauge.startswith("length") and ab_initio.B is not None:
+            raise InvalidInputException("Length gauge with a static B field is not implemented")
+
+        if A0 is None:
+            raise InvalidInputException("A0 must be specified")
+        A0_t = torch.tensor(A0, device=rc.device)
         if A0_t.shape[-1] == 2:  # handle complex tensors
             A0_t = torch.view_as_complex(A0_t)
         else:
@@ -103,6 +102,7 @@ class Light(TreeNode):
         if self.coherent:
             self.amp_mat = {}
             self.omega = {}
+            self.E_frac = {}
         elif self.symmetric:
             self.plus = {}
             self.plus_deg = {}
@@ -148,13 +148,25 @@ class Light(TreeNode):
         ab_initio = self.ab_initio
         if self.gauge == "velocity":
             amp_mat = torch.einsum("i, kiab -> kab", A0, ab_initio.P)
-        elif self.gauge == "length":
-            assert ab_initio.R is not None
-            amp_mat = torch.einsum("i, kiab -> kab", A0 * omega, ab_initio.R)
-        else:
-            raise InvalidInputException(
-                "Parameter gauge should only be velocity or length"
-            )
+        elif self.gauge.startswith("length"):
+            assert ab_initio.xi is not None
+            assert ab_initio.lattice is not None
+            assert ab_initio.kpts_neighbors is not None
+            self.E_frac[patch_id] = A0 @ ab_initio.lattice.to(A0.dtype) / (2 * np.pi)
+            self.kpts_neighbors = torch.as_tensor(ab_initio.kpts_neighbors, dtype=torch.long, device=rc.device)   # (2, 3, nk_mine)
+            self.drhodk_dir_weight = torch.as_tensor(ab_initio.kmesh, dtype=torch.float64, device=rc.device) / 2
+            if self.gauge == "length":
+                assert ab_initio.D is not None
+                assert ab_initio.U is not None
+                amp_mat = torch.einsum("i, kiab -> kab", A0, ab_initio.xi - 1j * ab_initio.D)
+                self.U = ab_initio.U
+            else:
+                amp_mat = torch.einsum("i, kiab -> kab", A0, ab_initio.xi)
+            ############################# DEBUG
+            # xi = ab_initio.xi
+            # print("finite:", torch.isfinite(xi).all().item(), " max|xi|:", xi.abs().max().item())
+            # print("largest |xi| per k (top 5):", xi.abs().amax(dim=(1, 2, 3)).topk(5))
+            ############################# DEBUG
 
         # reshape omega here for convenient broadcasting
         omega = (omega * torch.ones([1, 1]).to(rc.device))[..., None, None, None]
@@ -223,10 +235,13 @@ class Light(TreeNode):
         if self.coherent:
             omega = self.omega[patch_id]
             prefac = (
-                -0.5j * torch.exp(-1j * omega * t) * prefac
+                0.5 * torch.exp(-1j * omega * t) * prefac
             )  # Louiville, symmetrization
-            interaction = prefac * self.amp_mat[patch_id]
-            return (interaction - interaction.swapaxes(-2, -1).conj()) @ rho
+            interaction = -1j * prefac * self.amp_mat[patch_id]
+            res = (interaction - interaction.swapaxes(-2, -1).conj()) @ rho
+            if self.gauge.startswith("length"):
+                res += self.E_dot_drhodk(rho, prefac, patch_id)
+            return res
         elif self.symmetric:
             prefac = 0.5 * prefac**2
             I_minus_rho = self.ab_initio.eye_bands - rho
@@ -257,7 +272,20 @@ class Light(TreeNode):
                 # return prefac * (I_minus_rho @ Prho - rho @ (Peye - Prho))
                 return prefac * (Prho - rho @ Peye)
 
+    def E_dot_drhodk(self, rho, prefac, patch_id):
+        rho_all = self.ab_initio.collect_rho(rho)                              # (nk, nb, nb, *batch)
+        nbr = self.kpts_neighbors                                              # (2, 3, nk_mine), global indices
+        w = self.drhodk_dir_weight.view((3,) + (1,) * rho_all.ndim)            # kmesh / 2
+        rho_p, rho_m = rho_all[nbr[0]], rho_all[nbr[1]]                        # (3, nk_mine, nb, nb, *batch)
+        if self.gauge == "length":                                             # parallel transport: U rho U^dag
+            rho_p = torch.einsum("jkab, jkbc..., jkec -> jkae...", self.U[0], rho_p, self.U[0].conj())
+            rho_m = torch.einsum("jkab, jkbc..., jkec -> jkae...", self.U[1], rho_m, self.U[1].conj())
+        drho = (rho_p - rho_m) * w
+        E_t = prefac[..., 0, 0, 0, None] * self.E_frac[patch_id]               # (*batch, 3)
+        return torch.einsum("...d, dkab... -> ...kab", E_t, drho)              # (*batch, nk_mine, nb, nb)
+
 
 def commutator(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     """Commutator of two tensors (along final two dimensions)."""
     return A @ B - B @ A
+    

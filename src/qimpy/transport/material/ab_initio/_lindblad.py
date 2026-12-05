@@ -218,7 +218,7 @@ class Lindblad(TreeNode):
         #    np.save(f'rho_dot_{self.cC}.npy',self.rho_dot0.cpu().numpy())
         #    self.cC += 1
         nbands = self.ab_initio.n_bands
-        print(self._calculate(rho)[..., range(nbands), range(nbands)].__abs__().max())
+        # print(self._calculate(rho)[..., range(nbands), range(nbands)].__abs__().max())
         return self.scale_factor[patch_id] * (self._calculate(rho) - self.rho_dot0)
   
     def _update_rho_dot0(self, rho: torch.Tensor) -> torch.Tensor:
