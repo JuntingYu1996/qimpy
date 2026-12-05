@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Sequence, Callable, Optional, Union, Protocol
+from typing import Sequence, Callable, Protocol
 import re
 
 import torch
@@ -25,13 +25,13 @@ class DynamicsTerm(Protocol):
 
     constant_params: dict[str, torch.Tensor]  #: Constant values of parameters
 
-    def initialize_fields(self, params: dict[str, torch.Tensor], patch_id: int) -> None:
+    def initialize_fields(self, params: dict[str, torch.Tensor]) -> None:
         """Initialize spatially-dependent fields / parameter sweeps per patch.
         Implement the part of `Material.initialize_fields` for current term.
         The `params` account for `constant_params` first and then override
         by any specified spatial dependent / parameter sweep values."""
 
-    def rho_dot(self, rho: torch.Tensor, t: float, patch_id: int) -> torch.Tensor:
+    def rho_dot(self, rho: torch.Tensor, t: float) -> torch.Tensor:
         """Compute drho/dt given rho, with input and output in Schrodinger picture.
         Only compute one half of the result; hermitian conjugate is added later."""
 
@@ -41,13 +41,13 @@ class AbInitio(Material):
 
     T: float
     mu: float
-    rotation: Optional[torch.Tensor]
+    rotation: torch.Tensor | None
     P: torch.Tensor  #: Momentum matrix elements
-    S: Optional[torch.Tensor]  #: Spin matrix elements
-    L: Optional[torch.Tensor]  #: Angular momentum matrix elements
-    R: Optional[torch.Tensor]  #: Position matrix elements (TODO: yet to be added)
-    B: Optional[torch.Tensor]  #: Constant applied external field
-    evecs: Optional[torch.Tensor]  #: Unitary rotations w.r.t data due to B, if any
+    S: torch.Tensor | None  #: Spin matrix elements
+    L: torch.Tensor | None  #: Angular momentum matrix elements
+    R: torch.Tensor | None  #: Position matrix elements (TODO: yet to be added)
+    B: torch.Tensor | None  #: Constant applied external field
+    evecs: torch.Tensor | None  #: Unitary rotations w.r.t data due to B, if any
     lindblad: Lindblad  #: ab-initio Lindblad scattering
     relaxation_time: RelaxationTime  #: semi-empirical relaxation time scattering
     light: Light  #: light-matter interactions
@@ -62,15 +62,15 @@ class AbInitio(Material):
         file: str,
         T: float,
         mu: float = 0.0,
-        rotation: Optional[TensorCompatible] = None,
-        orbital_zeeman: Optional[bool] = None,
-        B: Optional[TensorCompatible] = None,
-        observable_names: Union[str, list[str]] = "n",
-        relaxation_time: Optional[Union[RelaxationTime, dict]] = None,
-        lindblad: Optional[Union[Lindblad, dict]] = None,
-        light: Optional[Union[Light, dict]] = None,
-        emField: Optional[Union[EMField, dict]] = None,
-        pulseB: Optional[Union[PulseB, dict]] = None,
+        rotation: TensorCompatible | None = None,
+        orbital_zeeman: bool | None = None,
+        B: TensorCompatible | None = None,
+        observable_names: str | list[str] = "n",
+        relaxation_time: RelaxationTime | dict | None = None,
+        lindblad: Lindblad | dict | None = None,
+        light: Light | dict | None = None,
+        emField: EMField | dict | None = None,
+        pulseB: PulseB | dict | None = None,
         process_grid: ProcessGrid,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
@@ -107,13 +107,15 @@ class AbInitio(Material):
             :yaml:`Control which observables will be output.`
             Specify either as a list of names, or a comma-separated string.
             Supported variables:
+
                 * n: number density
                 * jx, jy: number flux components
                 * Sx, Sy, Sz: spin density components
                 * jx_Sx, jx_Sy, ...: spin flux, where jx_Sy = Sy flux along x direction
+
             By default, only n (number density) is output.
         """
-        self.comm = process_grid.get_comm("k")
+        super().__init__()
         self.file = file
         self.orbital_zeeman = orbital_zeeman
         self.mu = mu
@@ -123,7 +125,7 @@ class AbInitio(Material):
             attrs = data_file.attrs
             spinorial = bool(attrs["spinorial"])
             haveL = bool(attrs["haveL"])
-            haveAdj = ("k_adj" in data_file)
+            haveAdj = "k_adj" in data_file
             if orbital_zeeman is None:
                 useL = haveL
             else:
@@ -133,17 +135,16 @@ class AbInitio(Material):
                         f"L not available in {file} for orbital-zeeman"
                     )
             if T > (Tmax := float(attrs["Tmax"])) * (1 + 1e-6):
-                raise InvalidInputException(f"{T = } exceeds {Tmax = }")
+                raise InvalidInputException(f"{T=} exceeds {Tmax=}")
             self.T = T
             wk = 1 / float(attrs["nkTot"])
             nk, n_bands = data_file["E"].shape
-            log.info(f"Initializing AbInitio material with {nk = } and {n_bands = }")
-            super().__init__(
-                wk=wk,
+            log.info(f"Initializing AbInitio material with {nk=} and {n_bands=}")
+            self.initialize(
+                wk=torch.tensor([wk], device=rc.device),
                 nk=nk,
                 n_bands=n_bands,
                 n_dim=3,
-                checkpoint_in=checkpoint_in,
                 process_grid=process_grid,
             )
 
@@ -207,7 +208,9 @@ class AbInitio(Material):
                 self.dynamics_terms["light"] = self.light
 
             if (emField is not None) or checkpoint_in.member("emField"):
-                self.add_child("emField", EMField, emField, checkpoint_in, ab_initio=self)
+                self.add_child(
+                    "emField", EMField, emField, checkpoint_in, ab_initio=self
+                )
                 self.dynamics_terms["emField"] = self.emField
 
             if (pulseB is not None) or checkpoint_in.member("pulseB"):
@@ -240,26 +243,26 @@ class AbInitio(Material):
                 observables.append(P_diag)
             elif match_S.match(observable_name):
                 if self.S is None:
-                    raise InvalidInputException(f"{observable_name = } unavailable")
+                    raise InvalidInputException(f"{observable_name=} unavailable")
                 observables.append(self.S[:, dir_name_to_index[observable_name[1]]])
             elif match_j_S.match(observable_name):
                 if self.S is None:
-                    raise InvalidInputException(f"{observable_name = } unavailable")
+                    raise InvalidInputException(f"{observable_name=} unavailable")
                 Pi = self.P[:, dir_name_to_index[observable_name[1]]]
                 Sj = self.S[:, dir_name_to_index[observable_name[4]]]
                 observables.append(0.5 * (Pi @ Sj + Sj @ Pi))
             elif match_L.match(observable_name):
                 if self.L is None:
-                    raise InvalidInputException(f"{observable_name = } unavailable")
+                    raise InvalidInputException(f"{observable_name=} unavailable")
                 observables.append(self.L[:, dir_name_to_index[observable_name[1]]])
             elif match_j_L.match(observable_name):
                 if self.L is None:
-                    raise InvalidInputException(f"{observable_name = } unavailable")
+                    raise InvalidInputException(f"{observable_name=} unavailable")
                 Pi = self.P[:, dir_name_to_index[observable_name[1]]]
                 Lj = self.L[:, dir_name_to_index[observable_name[4]]]
                 observables.append(0.5 * (Pi @ Lj + Lj @ Pi))
             else:
-                raise InvalidInputException(f"{observable_name = } is not supported")
+                raise InvalidInputException(f"{observable_name=} is not supported")
         self.observables = torch.stack(observables, dim=0)
         self.observable_names = list(observable_names)
         self.include_coherent = False
@@ -281,16 +284,15 @@ class AbInitio(Material):
         return list(attrs.keys())
 
     def initialize_fields(
-        self, rho: torch.Tensor, params: dict[str, torch.Tensor], patch_id: int
+        self, rho: torch.Tensor, params: dict[str, torch.Tensor]
     ) -> None:
-        self.initialize_fields_local(rho, patch_id, **params)
+        self.initialize_fields_local(rho, **params)
 
     def initialize_fields_local(
         self,
         rho: torch.Tensor,
-        patch_id: int,
         *,
-        pumpB: Optional[torch.Tensor] = None,
+        pumpB: torch.Tensor | None = None,
         **kwargs,
     ) -> None:
         if pumpB is not None:
@@ -304,7 +306,7 @@ class AbInitio(Material):
             for key, value in kwargs.items():
                 if key.startswith(prefix):
                     params[key.replace(prefix, "")] = value
-            dynamics_term.initialize_fields(params, patch_id)
+            dynamics_term.initialize_fields(params)
 
     def read_scalars(self, data_file: Checkpoint, name: str) -> torch.Tensor:
         """Read quantities that don't transform with rotations from data_file."""
@@ -340,7 +342,7 @@ class AbInitio(Material):
             )
         return result
 
-    def apply_evecs(self, M: Optional[torch.Tensor]) -> None:
+    def apply_evecs(self, M: torch.Tensor | None) -> None:
         """Apply transformation by `evecs` to final two band dimensions.
         For convenience, handles optional tensors = None correctly."""
         if M is not None:
@@ -383,7 +385,7 @@ class AbInitio(Material):
     ) -> Callable[[torch.Tensor], torch.Tensor]:  # absorbing boundary
         return torch.zeros_like
 
-    def rho_dot(self, rho: torch.Tensor, t: float, patch_id: int) -> torch.Tensor:
+    def rho_dot(self, rho: torch.Tensor, t: float) -> torch.Tensor:
         """Overall drho/dt in interaction picture.
         Input and output rho are in packed (real) form."""
         if not self.dynamics_terms and not self.include_coherent:
@@ -403,7 +405,7 @@ class AbInitio(Material):
         if self.include_coherent:
             rho_dot_S += 1j * torch.einsum("...kab, kb -> ...kab", rho_S, self.E)
         for dynamics_term in self.dynamics_terms.values():
-            rho_dot_S += dynamics_term.rho_dot(rho_S, t, patch_id)
+            rho_dot_S += dynamics_term.rho_dot(rho_S, t)
 
         # Convert result back to interaction picture:
         watch = StopWatch("AbInitio.rho_dot_post")
@@ -421,6 +423,10 @@ class AbInitio(Material):
         phase_conj = self.schrodingerV(t)[None, :].conj()
         observablesI = self.observables * phase_conj  # switch to interaction picture
         return (ph.pack(observablesI) * ph.w_overlap).flatten(1, 3)
+
+    def get_flux_indices(self) -> list[int]:
+        # Only generate flux for particle number (charge) if present:
+        return [i for i, name in enumerate(self.observable_names) if name == "n"]
 
 
 class Contactor:

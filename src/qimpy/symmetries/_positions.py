@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 import torch
 
@@ -12,8 +12,8 @@ class LabeledPositions(NamedTuple):
 
     positions: torch.Tensor  #: fractional coordinates of points (N x 3)
     scalars: torch.Tensor  #: scalar labels (Ns x N)
-    vectors: Optional[torch.Tensor] = None  #: vector labels (Nv x N x 3)
-    pseudovectors: Optional[torch.Tensor] = None  #: pseudovector labels (Npv x N x 3)
+    vectors: torch.Tensor | None = None  #: vector labels (Nv x N x 3)
+    pseudovectors: torch.Tensor | None = None  #: pseudovector labels (Npv x N x 3)
 
 
 def get_space_group(
@@ -63,7 +63,7 @@ def get_space_group(
             err = (vectors0[:, None] - vectors[:, :, None]).norm(dim=(0, 3))
             mask = torch.logical_and(err < tolerance, mask)
         if pseudovectors0 is not None:
-            pseudovectors = vectors0 @ sym_pseudovectors[i_sym].T
+            pseudovectors = pseudovectors0 @ sym_pseudovectors[i_sym].T
             err = (pseudovectors0[:, None] - pseudovectors[:, :, None]).norm(dim=(0, 3))
             mask = torch.logical_and(err < tolerance, mask)
 

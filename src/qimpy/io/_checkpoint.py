@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Optional, NamedTuple, TypeVar, Sequence
+from typing import Any, NamedTuple, TypeVar, Sequence
 import os
 
 import h5py
@@ -41,7 +41,19 @@ class Checkpoint(h5py.File):
             filename_open = filename  # Directly open the target filename,
             self.filename_move = ""  # and don't move at the end
         mode = "w" if writable else "r"  # don't allow r+, a etc. for safety
-        super().__init__(filename_open, mode, driver="mpio", comm=rc.comm)
+
+        # Use parallel-h5py if needed and supported, else wrap serial-h5py from head:
+        driver_args = {}
+        self.write_from_head = False
+        if rc.n_procs > 1:
+            if h5py.get_config().mpi:
+                driver_args = dict(driver="mpio", comm=rc.comm)
+            elif writable:  # Can read independently without parallel support
+                self.write_from_head = True
+                if not rc.is_head:
+                    # Non-head processes work in-memory and don't write file:
+                    driver_args = dict(driver="core", backing_store=False)
+        super().__init__(filename_open, mode, **driver_args)
         mode_name = "writing:" if writable else "reading"
         log.info(f"\nOpened checkpoint file '{filename_open}' for {mode_name}")
 
@@ -65,14 +77,28 @@ class Checkpoint(h5py.File):
         written from current process.
         This may be called from any subset of MPI processes independently,
         as no metadata modification such as dataset creation is done here.
+
+        If write_from_head workaround for serial h5py is active, all processes
+        need to call this function, otherwise gather will hang below. (Needs fix.)
         """
         assert self.writable
         assert len(offset) == len(data.shape)
         assert len(offset) == len(dset.shape)
+        if self.write_from_head:
+            # TODO: improve/bypass this logic to not use object communication
+            payloads = rc.comm.gather((tuple(offset), rc.to_np(data)), root=0)
+            if rc.is_head:
+                for off, arr in payloads:
+                    dset[
+                        tuple(
+                            slice(off[i], off[i] + s) for i, s in enumerate(arr.shape)
+                        )
+                    ] = arr
+            return
         index = tuple(
             slice(offset[i], offset[i] + s_i) for i, s_i in enumerate(data.shape)
         )
-        dset[index] = data.to(rc.cpu).numpy()
+        dset[index] = rc.to_np(data)
 
     def read_slice(
         self, dset: Any, offset: tuple[int, ...], size: tuple[int, ...]
@@ -86,15 +112,22 @@ class Checkpoint(h5py.File):
         index = tuple(
             slice(offset[i], offset[i] + size[i]) for i, s_i in enumerate(dset.shape)
         )
-        return torch.from_numpy(dset[index]).to(rc.device)
+        return rc.from_np(dset[index])
 
     def create_dataset_real(
-        self, path: str, shape: tuple[int, ...], dtype: torch.dtype = torch.float64
+        self,
+        path: str,
+        shape: tuple[int, ...],
+        dtype: torch.dtype | np.dtype = torch.float64,
     ) -> Any:
         """Create a dataset at `path` suitable for a real array of size `shape`.
         Additionally, `dtype` is translated
         from torch to numpy for convenience."""
-        return self.create_dataset(path, shape=shape, dtype=rc.np_type[dtype])
+        return self.create_dataset(
+            path,
+            shape=shape,
+            dtype=(rc.np_type[dtype] if isinstance(dtype, torch.dtype) else dtype),
+        )
 
     def create_dataset_complex(
         self, path: str, shape: tuple[int, ...], dtype: torch.dtype = torch.complex128
@@ -128,7 +161,7 @@ class CheckpointPath(NamedTuple):
     Useful as construction parameter for objects, to load data from
     checkpoint when available."""
 
-    checkpoint: Optional[Checkpoint] = None  #: Checkpoint, if available.
+    checkpoint: Checkpoint | None = None  #: Checkpoint, if available.
     path: str = ""  #: Path within checkpoint
 
     def relative(self, relative_path: str) -> CheckpointPath:
@@ -184,11 +217,14 @@ class CheckpointPath(NamedTuple):
     ) -> Any:
         """Create dataset with `name` within current checkpoint path."""
         assert self.checkpoint is not None
-        self.checkpoint.create_dataset(
-            "/".join((self.path, name)), shape, dtype, **kwargs
+        return self.checkpoint.create_dataset(
+            "/".join((self.path, name)),
+            shape,
+            dtype=(rc.np_type[dtype] if isinstance(dtype, torch.dtype) else dtype),
+            **kwargs,
         )
 
-    def write(self, name: str, data: torch.Tensor) -> str:
+    def write(self, name: str, data: torch.Tensor | np.ndarray) -> str:
         """Write `data` available on all processes to `name` within current path.
         This is convenient for small tensors that are not split over MPI.
         For complex data, pass a real view that has a final dimension of length 2.
@@ -198,7 +234,7 @@ class CheckpointPath(NamedTuple):
         assert checkpoint is not None
         dset = checkpoint.create_dataset_real(path, data.shape, data.dtype)
         if rc.is_head:
-            dset[...] = data.to(rc.cpu).numpy()
+            dset[...] = rc.to_np(data) if isinstance(data, torch.Tensor) else data
         return name
 
     def read(self, name: str, report: bool = True) -> torch.Tensor:
@@ -209,12 +245,29 @@ class CheckpointPath(NamedTuple):
         if report:
             log.info(f"Loading {name}")
         dset = checkpoint[path]
-        return torch.from_numpy(dset[...]).to(rc.device)
+        return rc.from_np(dset[...])
 
-    def read_optional(self, name: str, report: bool = True) -> Optional[torch.Tensor]:
+    def read_np(self, name: str, report: bool = True) -> np.ndarray:
+        """Read entire dataset from `name`, reporting to log if `report`."""
+        checkpoint, path = self.relative(name)
+        assert checkpoint is not None
+        assert path in checkpoint
+        if report:
+            log.info(f"Loading {name}")
+        dset = checkpoint[path]
+        return np.array(dset)
+
+    def read_optional(self, name: str, report: bool = True) -> torch.Tensor | None:
         """Handle optional dataset with `read`, returning None if not found."""
         try:
             return self.read(name, report)
+        except AssertionError:
+            return None
+
+    def read_optional_np(self, name: str, report: bool = True) -> np.ndarray | None:
+        """Handle optional dataset with `read`, returning None if not found."""
+        try:
+            return self.read_np(name, report)
         except AssertionError:
             return None
 
@@ -233,6 +286,12 @@ class CheckpointPath(NamedTuple):
         checkpoint, path = self.relative(name)
         assert checkpoint is not None
         return str(np.bytes_(checkpoint[path]).decode())
+
+    def read_str_list(self, name: str, sep: str = ",") -> list[str]:
+        """Read list of regular strings tokenized from single byte string in checkpoint.
+        This handles the edge case of an empty list (whereas str.split returns [''])."""
+        result = self.read_str(name)
+        return result.split(sep) if result else list[str]()
 
     def __getitem__(self, key) -> Any:
         checkpoint, path = self.relative(key)

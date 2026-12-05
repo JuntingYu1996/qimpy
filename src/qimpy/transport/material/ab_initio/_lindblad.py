@@ -1,8 +1,8 @@
 from __future__ import annotations
-from typing import Union
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from qimpy import rc, log, TreeNode
 from qimpy.io import (
@@ -11,7 +11,7 @@ from qimpy.io import (
     InvalidInputException,
     CheckpointContext,
 )
-from qimpy.mpi import BufferView
+from qimpy.mpi import all_gather_padded
 from qimpy.math import ceildiv
 from qimpy.profiler import stopwatch
 from qimpy.transport import material
@@ -24,8 +24,12 @@ class Lindblad(TreeNode):
     rho_dot0: torch.Tensor  #: rho_dot(rho0) for detailed balance correction
 
     constant_params: dict[str, torch.Tensor]  #: constant values of parameters
-    scale_factor: dict[int, torch.Tensor]  #: scale factors per patch
+    scale_factor: torch.Tensor  #: scale factors per parameter sweep
     detailed_balance: str
+
+    low_rank_file: str  #: Name of HDF5 file to load `U` and `Vdag` from
+    U: torch.Tensor  #: Low-rank approximation to P and Pbar (left factor)
+    Vdag: torch.Tensor  #: Low-rank approximation to P and Pbar (right factor)
 
     @stopwatch
     def __init__(
@@ -35,6 +39,7 @@ class Lindblad(TreeNode):
         data_file: Checkpoint,
         scale_factor: float = 1.0,
         detailed_balance: str = "single",
+        low_rank_file: str = "",
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
         """
@@ -48,13 +53,18 @@ class Lindblad(TreeNode):
         super().__init__()
         self.ab_initio = ab_initio
         self.detailed_balance = detailed_balance
+        self.low_rank_file = low_rank_file
+
+        if low_rank_file:
+            # TODO: load U and Vdag and then skip P initialization below
+            raise NotImplementedError
 
         if detailed_balance == "spatial":
             max_dmu = 1e-3
             eps = 1e-12
             dmu_eps = 1e-8
 
-            self.mu0 = torch.ones(1,1).to(rc.device) * ab_initio.mu
+            self.mu0 = torch.ones(1, 1).to(rc.device) * ab_initio.mu
 
             self.max_dbetamu = max_dmu / ab_initio.T
             self.max_dmu = max_dmu
@@ -63,8 +73,9 @@ class Lindblad(TreeNode):
             self.dmu_eps = float(dmu_eps)
             self.exp_betaE = torch.exp(ab_initio.E / ab_initio.T)[None, None]
         elif detailed_balance not in ["single", "none", "emission"]:
-            raise InvalidInputException(f"{detailed_balance} detailed_balance only has spatial, single, and none implemented")
-          
+            raise InvalidInputException(
+                f"{detailed_balance} detailed_balance only has spatial, single, and none implemented"
+            )
 
         if not bool(data_file.attrs["ePhEnabled"]):
             raise InvalidInputException("No e-ph scattering available in data file")
@@ -82,22 +93,16 @@ class Lindblad(TreeNode):
         prefactor = np.pi * ab_initio.wk
 
         # Collect together evecs for all k if needed:
-        if (ab_initio.comm.size == 1) or (ab_initio.evecs is None):
+        if (ab_initio.group.size() == 1) or (ab_initio.evecs is None):
             evecs = ab_initio.evecs
         else:
-            sendbuf = ab_initio.evecs.contiguous()
-            recvbuf = torch.zeros(
-                (nk,) + sendbuf.shape[1:], dtype=sendbuf.dtype, device=rc.device
+            evecs = all_gather_padded(
+                ab_initio.evecs.contiguous(),
+                np.diff(ab_initio.k_division.n_prev),
+                ab_initio.group,
             )
-            mpi_type = rc.mpi_type[sendbuf.dtype]
-            recv_prev = ab_initio.k_division.n_prev * n_bands_sq
-            ab_initio.comm.Allgatherv(
-                (BufferView(sendbuf), np.prod(sendbuf.shape), 0, mpi_type),
-                (BufferView(recvbuf), np.diff(recv_prev), recv_prev[:-1], mpi_type),
-            )
-            evecs = recvbuf
 
-        def get_mine(ik) -> Union[torch.Tensor, slice, None]:
+        def get_mine(ik) -> torch.Tensor | slice | None:
             """Utility to fetch efficient slices of relevant k-points."""
             if ab_initio.k_division.n_procs == 1:
                 return slice(None)  # no split, so bypass search
@@ -126,13 +131,13 @@ class Lindblad(TreeNode):
         cp_omega_ph = data_file["omega_ph"]
         cp_G = data_file["G"]
         if detailed_balance == "emission":
-            cp_E = torch.from_numpy(np.array(data_file["E"])).to(rc.device)
+            cp_E = rc.from_np(np.array(data_file["E"]))
         for block_start, block_stop in zip(block_lims[:-1], block_lims[1:]):
             # Read current slice of data:
             cur = slice(block_start, block_stop)
-            ik, jk = torch.from_numpy(cp_ikpair[cur]).to(rc.device).T
-            omega_ph = torch.from_numpy(cp_omega_ph[cur]).to(rc.device)
-            G = torch.from_numpy(cp_G[cur]).to(rc.device)
+            ik, jk = rc.from_np(cp_ikpair[cur]).T
+            omega_ph = rc.from_np(cp_omega_ph[cur])
+            G = rc.from_np(cp_G[cur])
             if evecs is not None:
                 G = torch.einsum("kba, kbc, kcd -> kad", evecs[ik].conj(), G, evecs[jk])
             bose_occ = bose(omega_ph, ab_initio.T)[:, None, None]
@@ -172,49 +177,56 @@ class Lindblad(TreeNode):
         self.P = P.unflatten(1, (nk_mine, nk)).swapaxes(2, 3).reshape(op_shape)
 
         # Finishing up ...
+        # TODO: replace P with U and Vdag below if low_rank_file
         self.P_eye = apply_batched(
             self.P, torch.tile(ab_initio.eye_bands[None], (nk, 1, 1))[..., None]
         )
-        nnzP = ab_initio.comm.allreduce(torch.count_nonzero(self.P))
-        ntotP = ab_initio.comm.allreduce(np.prod(self.P.shape))
-        fill_percent_P = 100.0 * nnzP / ntotP
+        ntotP = 2 * (nk * n_bands_sq) ** 2
+        nnzP = torch.count_nonzero(self.P)
+        dist.all_reduce(nnzP, group=ab_initio.group)
+        fill_percent_P = 100.0 * nnzP.item() / ntotP
         log.info(f"P tensor fill fraction: {fill_percent_P:.1f}%")
 
         if detailed_balance in ["none", "emission"]:
-            log.info(f"Setting rho_dot0 to zero for {detailed_balance} detailed balance scheme")
-            self.rho_dot0 = 0 
+            log.info(
+                f"Setting rho_dot0 to zero for {detailed_balance} detailed balance scheme"
+            )
+            self.rho_dot0 = 0
         else:
-            log.info(f"Computing rho_dot0 for {detailed_balance} detailed balance scheme")
+            log.info(
+                f"Computing rho_dot0 for {detailed_balance} detailed balance scheme"
+            )
             self.rho_dot0 = self._calculate(ph.unpack(ab_initio.rho0))
 
         self.constant_params = dict(
             scale_factor=torch.tensor(scale_factor, device=rc.device)
         )
-        self.scale_factor = dict()
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
     ) -> list[str]:
         attrs = cp_path.attrs
         attrs["scale_factor"] = self.constant_params["scale_factor"].item()
+        attrs["detailed_balance"] = self.detailed_balance
+        attrs["low_rank_file"] = self.low_rank_file
         return list(attrs.keys())
 
-    def initialize_fields(self, params: dict[str, torch.Tensor], patch_id: int) -> None:
-        self._initialize_fields(patch_id, **params)
+    def initialize_fields(self, params: dict[str, torch.Tensor]) -> None:
+        self._initialize_fields(**params)
 
-    def _initialize_fields(self, patch_id: int, *, scale_factor: torch.Tensor) -> None:
-        self.scale_factor[patch_id] = scale_factor[..., None, None, None]
+    def _initialize_fields(self, *, scale_factor: torch.Tensor) -> None:
+        self.scale_factor = scale_factor[..., None, None, None]
 
     @stopwatch
-    def rho_dot(self, rho: torch.Tensor, t: float, patch_id: int) -> torch.Tensor:
+    def rho_dot(self, rho: torch.Tensor, t: float) -> torch.Tensor:
         """drho/dt due to scattering in Schrodinger picture.
         Input and output rho are in unpacked (complex Hermitian) form."""
         if self.detailed_balance == "spatial":
             if self.mu0.shape == (1, 1):
                 self.mu0 = torch.tile(self.mu0, rho.shape[:2])
             self.rho_dot0 = self._update_rho_dot0(rho)
-        return self.scale_factor[patch_id] * (self._calculate(rho) - self.rho_dot0)
-  
+        return self.scale_factor * (self._calculate(rho) - self.rho_dot0)
+
     def _update_rho_dot0(self, rho: torch.Tensor) -> torch.Tensor:
         """Update rho_dot0 for detailed balance."""
         ab_initio = self.ab_initio
@@ -227,16 +239,16 @@ class Lindblad(TreeNode):
         rho0 = torch.diag_embed(fk_eq)
         return self._calculate(ph.unpack(rho0))
 
-    def find_mu(self, f: torch.Tensor,mu0: torch.Tensor) -> torch.Tensor:
-        '''find mu based on occupations f, Does not work for k-point parralelization '''
+    def find_mu(self, f: torch.Tensor, mu0: torch.Tensor) -> torch.Tensor:
+        """find mu based on occupations f, Does not work for k-point parralelization"""
         ab_initio = self.ab_initio
         T = ab_initio.T
         betamu = mu0 / T
         sum_rule = "xykb -> xy"
-        f_total = torch.einsum(sum_rule, f) 
-        reshape = betamu.shape + (1,1)
+        f_total = torch.einsum(sum_rule, f)
+        reshape = betamu.shape + (1, 1)
         # Fermi-dirac distribution, shape (Nx, Ny, Nk, Nb)
-        
+
         exp_beta_Emu = self.exp_betaE / torch.exp(betamu).reshape(reshape)
         distribution = 1 / (exp_beta_Emu + 1)
         F = torch.einsum(sum_rule, distribution) - f_total
@@ -254,11 +266,13 @@ class Lindblad(TreeNode):
             F = torch.einsum(sum_rule, distribution) - f_total
             if torch.max(torch.abs(dbetamu)) < self.dbetamu_eps:
                 break
-            if  c > 100:
-                log.info(f'mu not found after 100 iterations. {torch.max(torch.abs(dbetamu))}')
-                break 
+            if c > 100:
+                log.info(
+                    f"mu not found after 100 iterations. {torch.max(torch.abs(dbetamu))}"
+                )
+                break
             c += 1
-        return betamu*T, distribution
+        return betamu * T, distribution
 
     def _calculate(self, rho: torch.Tensor) -> torch.Tensor:
         """Internal drho/dt calculation without detailed balance / scaling."""
@@ -266,7 +280,10 @@ class Lindblad(TreeNode):
         ph = ab_initio.packed_hermitian
         eye = ab_initio.eye_bands
         rho_all = self._collectT(ph.pack(rho))  # packed, all k
-        Prho_packed = apply_batched(self.P, rho_all)
+        if self.low_rank_file:
+            Prho_packed = apply_low_rank_batched(self.U, self.Vdag, rho_all)
+        else:
+            Prho_packed = apply_batched(self.P, rho_all)
         Prho_packed[1] -= self.P_eye[1]  # convert [1] to Pbar @ (rho - eye)
         Prho, minus_Prhobar = ph.unpack(Prho_packed)
         return (eye - rho) @ Prho + rho @ minus_Prhobar  # unpacked, my k only
@@ -275,27 +292,29 @@ class Lindblad(TreeNode):
         """Collect rho from all MPI processes and transpose batch dimension.
         Batch dimension is put at end for efficient matrix multiplication."""
         ab_initio = self.ab_initio
-        if ab_initio.comm.size == 1:
+        if ab_initio.group.size() == 1:
             return torch.einsum("...kab -> kab...", rho)
-        nk = ab_initio.k_division.n_tot
-        n_bands = ab_initio.n_bands
         batch_shape = rho.shape[:-3]
-        n_batch = int(np.prod(batch_shape))
-        sendbuf = rho.reshape(n_batch, -1).T.contiguous()
-        recvbuf = torch.zeros(
-            (n_batch, nk * n_bands * n_bands), dtype=rho.dtype, device=rc.device
-        )
-        mpi_type = rc.mpi_type[rho.dtype]
-        recv_prev = ab_initio.k_division.n_prev * n_bands * n_bands * n_batch
-        ab_initio.comm.Allgatherv(
-            (BufferView(sendbuf), np.prod(rho.shape), 0, mpi_type),
-            (BufferView(recvbuf), np.diff(recv_prev), recv_prev[:-1], mpi_type),
-        )
-        return recvbuf.reshape((nk, n_bands, n_bands) + batch_shape)
+        return all_gather_padded(
+            rho.flatten(0, -4).permute(1, 2, 3, 0).contiguous(),
+            np.diff(ab_initio.k_division.n_prev),
+            ab_initio.group,
+        ).unflatten(-1, batch_shape)
 
 
 def apply_batched(P: torch.Tensor, rho: torch.Tensor) -> torch.Tensor:
     """Apply batched flattened-rho operator P on batched rho.
     Batch dimension is at end of input, and at beginning of output."""
     result = torch.einsum("ikK, K... -> i...k", P, rho.flatten(0, 2))
+    return result.unflatten(-1, (-1,) + rho.shape[1:3])
+
+
+def apply_low_rank_batched(
+    U: torch.Tensor, Vdag: torch.Tensor, rho: torch.Tensor
+) -> torch.Tensor:
+    """Apply batched flattened-rho operator P on batched rho
+    using low-rank factorization in `U` and `Vdag`.
+    Batch dimension is at end of input, and at beginning of output."""
+    Vdag_rho = torch.einsum("ink, k... -> in...", Vdag, rho.flatten(0, 2))
+    result = torch.einsum("ikn, in... -> i...k", U, Vdag_rho)
     return result.unflatten(-1, (-1,) + rho.shape[1:3])

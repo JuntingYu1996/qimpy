@@ -3,14 +3,7 @@ from sphinx.application import Sphinx
 from sphinx.util.docutils import SphinxDirective
 from docutils.statemachine import ViewList
 from docutils import nodes
-from typing import (
-    get_type_hints,
-    get_args,
-    get_origin,
-    Optional,
-    NamedTuple,
-)
-from collections.abc import Sequence
+from typing import get_type_hints, get_args, get_origin, NamedTuple, Sequence
 from functools import lru_cache
 import importlib
 import inspect
@@ -26,7 +19,7 @@ class Parameter(NamedTuple):
     default: str  #: String representing default value, if any
     summary: str  #: One-line summary
     doc: str  #: Full doc-string.
-    classdoc: Optional[ClassInputDoc] = None  #: Documentation of this class
+    classdoc: ClassInputDoc | None = None  #: Documentation of this class
     typename: str = ""  # Name of type (used only if no `classdoc`)
 
 
@@ -70,7 +63,7 @@ class ClassInputDoc:
                     param_doc, param_summary = yaml_remove_split(param_doc)
                     typenames = []
                     # Recur down on compound objects:
-                    param_class: Optional[ClassInputDoc] = None
+                    param_class: ClassInputDoc | None = None
                     for cls_option in get_args(param_type):
                         if inspect.isclass(cls_option) and issubclass(
                             cls_option, constructable
@@ -105,6 +98,7 @@ class ClassInputDoc:
 
     def write_rest_file(self, fname: str) -> None:
         """Write ReST file containing input documentation of this class."""
+
         # Helper to write a title:
         def write_title(file, title: str, underline: str) -> None:
             file.write(f"{title}\n{underline * len(title)}\n\n")
@@ -211,7 +205,7 @@ class YamlDocDirective(SphinxDirective):
             f"\nComponent classes:\n\n"
             f".. toctree::\n"
             f"    :maxdepth: 1\n\n"
-            f"    {classdoc.cls.__qualname__} <yamldoc/{class_path}>\n"
+            f"    {classdoc.cls.__qualname__} </yamldoc/{class_path}>\n"
         )
         for line in toclines.split("\n"):
             viewlist.append(line, "memory.rst", len(viewlist))
@@ -287,7 +281,7 @@ def get_path_from_class(cls: type) -> str:
     return ".".join(module_elems)
 
 
-def get_parameters(docstr: Optional[str]) -> tuple[str, dict[str, str]]:
+def get_parameters(docstr: str | None) -> tuple[str, dict[str, str]]:
     """Parse constructor docstring `docstr` into parameter descriptions.
     Returns header of constructor documentation, and for each parameter."""
     result: dict[str, str] = {}
@@ -462,3 +456,7 @@ def setup(app):
     app.add_role("yamltype", yaml_highlight("type"))
     app.add_role("yamlcomment", yaml_highlight("comment"))
     app.connect("builder-inited", create_yamldoc_rst_files)
+    app.connect(
+        "autodoc-skip-member",
+        lambda app, what, name, obj, skip, options: (True if name == "MPI" else None),
+    )

@@ -1,9 +1,5 @@
 from __future__ import annotations
-
-import os
-from typing import Optional, Union
-import pathlib
-import re
+from functools import cached_property
 
 import numpy as np
 import torch
@@ -15,6 +11,7 @@ from qimpy.lattice import Lattice
 from qimpy.symmetries import LabeledPositions
 from qimpy.grid import FieldH
 from . import Pseudopotential, _ions_projectors, _ions_atomic, _ions_update
+from ._augmentation import Augmentation
 
 
 class Ions(TreeNode):
@@ -29,19 +26,21 @@ class Ions(TreeNode):
     slices: list[slice]  #: slice to get each ion type
     pseudopotentials: list[Pseudopotential]  #: pseudopotential for each type
     positions: torch.Tensor  #: fractional positions of each ion (n_ions x 3)
-    velocities: Optional[torch.Tensor]  #: Cartesian velocities of each ion (n_ions x 3)
+    velocities: torch.Tensor | None  #: Cartesian velocities of each ion (n_ions x 3)
     types: torch.Tensor  #: type of each ion (n_ions, int)
-    Q: Optional[torch.Tensor]  #: initial / Lowdin charge (oxidation state) for each ion
-    M: Optional[torch.Tensor]  #: initial / Lowdin magnetic moment for each ion
+    Q: torch.Tensor | None  #: initial / Lowdin charge (oxidation state) for each ion
+    M: torch.Tensor | None  #: initial / Lowdin magnetic moment for each ion
     Z: torch.Tensor  #: charge of each ion type (n_types, float)
     Z_tot: float  #: total ionic charge
     rho_tilde: FieldH  #: ionic charge density (uses coulomb.ion_width)
+    phi_o_offset: float  #: ion potential offset due to ion width
     Vloc_tilde: FieldH  #: local potential due to ions (including from rho)
     n_core_tilde: FieldH  #: partial core electronic density (for XC)
     beta: dft.electrons.Wavefunction  #: pseudopotential projectors (split-basis only)
-    beta_full: Optional[dft.electrons.Wavefunction]  #: full-basis version of `beta`
+    beta_full: dft.electrons.Wavefunction | None  #: full-basis version of `beta`
     beta_version: int  #: version of `beta` to invalidate cached projections
     D_all: torch.Tensor  #: nonlocal pseudopotential matrix (all atoms)
+    augmentation: Augmentation | None  #: ultrasoft augmentation (None if NC)
     dEtot_drho_basis: float  #: dE/d(basis function density) for Pulay correction
 
     _get_projectors = _ions_projectors.get_projectors
@@ -59,8 +58,8 @@ class Ions(TreeNode):
         checkpoint_in: CheckpointPath = CheckpointPath(),
         lattice: Lattice,
         fractional: bool = True,
-        coordinates: Optional[list] = None,
-        pseudopotentials: Optional[Union[str, list[str]]] = None,
+        coordinates: list | None = None,
+        pseudopotentials: str | list[str | None] = None,
     ) -> None:
         """Initialize geometry and pseudopotentials.
 
@@ -112,11 +111,8 @@ class Ions(TreeNode):
             pseudopotentials = []
         if isinstance(pseudopotentials, str):
             pseudopotentials = [pseudopotentials]
-        prefixes = [""]
-        if "QIMPY_PSEUDO_DIR" in os.environ:
-            prefixes.extend(os.environ["QIMPY_PSEUDO_DIR"].split(":"))
         self.pseudopotential_filenames = [
-            self._get_pseudopotential_filename(symbol, pseudopotentials, prefixes)
+            Pseudopotential.get_filename(symbol, pseudopotentials)
             for symbol in self.symbols
         ]
         self.pseudopotentials = [
@@ -134,7 +130,7 @@ class Ions(TreeNode):
         """Number of replicas used in future NEB / phonons support."""
         return 1
 
-    def _process_coordinates(self, coordinates: Optional[list]) -> None:
+    def _process_coordinates(self, coordinates: list | None) -> None:
         if coordinates is None:
             coordinates = []
         assert isinstance(coordinates, list)
@@ -184,7 +180,7 @@ class Ions(TreeNode):
         self.Q = self._process_Q_initial(Q_initial)
         self.M = self._process_M_initial(M_initial)
 
-    def _process_velocities(self, velocities: list) -> Optional[torch.Tensor]:
+    def _process_velocities(self, velocities: list) -> torch.Tensor | None:
         """Fill in missing velocities (if any specified)."""
         if velocities.count(None) == self.n_ions:
             return None  # no velocities specified
@@ -195,7 +191,7 @@ class Ions(TreeNode):
             dtype=torch.double,
         )
 
-    def _process_Q_initial(self, Q_initial: list) -> Optional[torch.Tensor]:
+    def _process_Q_initial(self, Q_initial: list) -> torch.Tensor | None:
         """Fill in missing oxidation states (if any specified)."""
         if Q_initial.count(None) == self.n_ions:
             return None  # no charge specified
@@ -205,7 +201,7 @@ class Ions(TreeNode):
             dtype=torch.double,
         )
 
-    def _process_M_initial(self, M_initial: list) -> Optional[torch.Tensor]:
+    def _process_M_initial(self, M_initial: list) -> torch.Tensor | None:
         """Fill in missing magnetizations (if any specified)."""
         M_lengths = set(
             [(len(M) if isinstance(M, list) else 1) for M in M_initial if M]
@@ -223,32 +219,6 @@ class Ions(TreeNode):
             dtype=torch.double,
         )
 
-    def _get_pseudopotential_filename(
-        self, symbol: str, pseudopotentials: list[str], prefixes: list[str]
-    ) -> str:
-        """Find exact pseudopotential filename for symbol from filename templates."""
-        symbol_variants = [symbol.lower(), symbol.upper(), symbol.capitalize()]
-        for ps_name in pseudopotentials:
-            if ps_name.count("$ID"):
-                # wildcard syntax
-                for prefix in prefixes:
-                    template = os.path.join(prefix, ps_name) if prefix else ps_name
-                    for symbol_variant in symbol_variants:
-                        filename_test = template.replace("$ID", symbol_variant)
-                        if pathlib.Path(filename_test).exists():
-                            return filename_test  # found
-            else:
-                # specific filename
-                basename = pathlib.PurePath(ps_name).stem
-                ps_symbol = re.split(r"[_\-\.]+", basename)[0]
-                if ps_symbol in symbol_variants:
-                    for prefix in prefixes:
-                        filename = os.path.join(prefix, ps_name) if prefix else ps_name
-                        if pathlib.Path(filename).exists():
-                            return filename
-                    raise FileNotFoundError(ps_name)
-        raise ValueError(f"no pseudopotential found for {symbol}")
-
     def report(self, report_grad: bool) -> None:
         """Report ionic positions / attributes, and optionally forces if `report_grad`."""
         log.info(
@@ -256,19 +226,15 @@ class Ions(TreeNode):
             f"  # in {'fractional' if self.fractional else 'Cartesian [a0]'} coordinates"
         )
         # Fetch to CPU in required coordinate system for reporting:
-        positions = (
-            (
-                self.positions
-                if self.fractional
-                else self.positions @ self.lattice.Rbasis.T
-            )
-            .to(rc.cpu)
-            .numpy()
+        positions = rc.to_np(
+            self.positions
+            if self.fractional
+            else self.positions @ self.lattice.Rbasis.T
         )
-        types = self.types.to(rc.cpu).numpy()
-        v = None if (self.velocities is None) else self.velocities.to(rc.cpu).numpy()
-        Q = None if (self.Q is None) else self.Q.to(rc.cpu).numpy()
-        M = None if (self.M is None) else self.M.to(rc.cpu).numpy()
+        types = rc.to_np(self.types)
+        v = None if (self.velocities is None) else rc.to_np(self.velocities)
+        Q = None if (self.Q is None) else rc.to_np(self.Q)
+        M = None if (self.M is None) else rc.to_np(self.M)
         any_attribs = not ((v is None) and (Q is None) and (M is None))
         for i_ion, (pos_x, pos_y, pos_z) in enumerate(positions):
             if any_attribs:
@@ -293,9 +259,8 @@ class Ions(TreeNode):
 
         # Report forces / stresses if requested:
         if report_grad:
-            forces = self.forces.detach().to(rc.cpu).numpy()
             log.info("\nforces:  # in Cartesian [Eh/a0] coordinates")
-            for type_i, (fx, fy, fz) in zip(types, forces):
+            for type_i, (fx, fy, fz) in zip(types, rc.to_np(self.forces)):
                 log.info(
                     f"- [{self.symbols[type_i]}, {fx:11.8f}, {fy:11.8f}, {fz:11.8f}]"
                 )
@@ -334,6 +299,10 @@ class Ions(TreeNode):
             for i_ps, ps in enumerate(self.pseudopotentials)
         )
 
+    @cached_property
+    def has_ultrasoft(self) -> bool:
+        return any(ps.is_ultrasoft for ps in self.pseudopotentials)
+
     @property
     def forces(self) -> torch.Tensor:
         """Cartesian forces [in Eh/a0] of each ion (n_ions x 3).
@@ -363,8 +332,7 @@ class Ions(TreeNode):
         return saved_list
 
     def _read_checkpoint(self, cp_path: CheckpointPath) -> None:
-        symbol_str = cp_path.read_str("symbols")
-        self.symbols = symbol_str.split(",") if symbol_str else list[str]()
+        self.symbols = cp_path.read_str_list("symbols")
         self.types = cp_path.read("types")
         self.positions = cp_path.read("positions")
         self.velocities = cp_path.read_optional("velocities")
@@ -390,12 +358,12 @@ class Ions(TreeNode):
         ]
 
     @property
-    def labeled_positions(self) -> Optional[LabeledPositions]:
+    def labeled_positions(self) -> LabeledPositions | None:
         """Labeled positions for symmetry detection."""
         if not self.n_ions:
             return None
         scalars = [self.types.to(torch.double)]  # atom type always a label
-        pseudovectors: Optional[torch.Tensor] = None  # only if vector magnetization
+        pseudovectors: torch.Tensor | None = None  # only if vector magnetization
         if self.Q is not None:
             scalars.append(self.Q)
         if self.M is not None:
@@ -408,3 +376,10 @@ class Ions(TreeNode):
             scalars=torch.stack(scalars),
             pseudovectors=pseudovectors,
         )
+
+    @property
+    def D_eff(self) -> torch.Tensor:
+        if self.augmentation is None:
+            return self.D_all
+        else:
+            return self.D_all + self.augmentation.D_aug

@@ -9,6 +9,7 @@ from qimpy.grid import FieldH
 from qimpy.dft import ions
 from qimpy.math import RadialFunction
 from qimpy.math.quintic_spline import Interpolator
+from ._augmentation import Augmentation
 
 
 def update(self: ions.Ions, system: dft.System) -> None:
@@ -35,6 +36,7 @@ def update(self: ions.Ions, system: dft.System) -> None:
             ),
         )
         self.D_all = torch.empty((0, 0), dtype=torch.complex128, device=rc.device)
+        self.augmentation = None
         if system.electrons.need_full_projectors:
             n_basis_tot = system.electrons.basis.n_tot
             self.beta_full = dft.electrons.Wavefunction(
@@ -52,8 +54,9 @@ def update(self: ions.Ions, system: dft.System) -> None:
     # Update ionic densities and potentials:
     _LocalTerms(self, system).update()
 
-    # Update pseudopotential matrix and projectors:
+    # Update pseudopotential matrix, augmentation and projectors:
     self._collect_ps_matrix(system.electrons.n_spinor)
+    self.augmentation = Augmentation(system) if self.has_ultrasoft else None
     if system.electrons.need_full_projectors:
         beta_full = self._get_projectors(system.electrons.basis, full_basis=True)
         self.beta_full = beta_full
@@ -134,7 +137,7 @@ class _LocalTerms:
         Gmax = grid.get_Gmax()
         ion_width = system.coulomb.ion_width
         for i_type, ps in enumerate(ions.pseudopotentials):
-            ps.update(Gmax, ion_width, system.electrons.comm)
+            ps.update(Gmax, ion_width, system.electrons.group)
             Vloc_coeff.append(ps.Vloc.f_tilde_coeff)
             n_core_coeff.append(ps.n_core.f_tilde_coeff)
         self.Vloc_coeff = torch.hstack(Vloc_coeff)
@@ -164,18 +167,22 @@ class _LocalTerms:
         ions.n_core_tilde.data[0] = (SF * self.Ginterp(self.n_core_coeff)).sum(dim=0)
         ions.rho_tilde.data = (SF * self.rho_kernel).sum(dim=0)
         # Add long-range part of local potential from ionic charge:
-        ions.Vloc_tilde += self.system.coulomb.kernel(
-            ions.rho_tilde, correct_G0_width=True
-        )
+        coulomb_kernel = self.system.coulomb.kernel
+        lattice = self.system.lattice
+        ions.phi_o_offset = (
+            -ions.Z_tot / lattice.volume
+        ) * coulomb_kernel.G0_correction
+        ions.Vloc_tilde += coulomb_kernel(ions.rho_tilde)
+        ions.Vloc_tilde.o += ions.phi_o_offset
 
     @stopwatch(name="Ions.LocalTerms.update_grad")
     def update_grad(self) -> None:
         """Accumulate local-pseudopotential force / stress contributions."""
         # Propagate long-range local-potential gradient to ionic charge gradient:
         ions = self.ions
-        ions.rho_tilde.grad += self.system.coulomb.kernel(
-            ions.Vloc_tilde.grad, correct_G0_width=True
-        )
+        coulomb_kernel = self.system.coulomb.kernel
+        ions.rho_tilde.grad += coulomb_kernel(ions.Vloc_tilde.grad)
+        ions.rho_tilde.grad.o += ions.Vloc_tilde.grad.o * coulomb_kernel.G0_correction
         if ions.lattice.requires_grad:
             ions.lattice.grad += self.system.coulomb.kernel.stress(
                 ions.Vloc_tilde.grad, ions.rho_tilde
@@ -203,6 +210,9 @@ class _LocalTerms:
             )
             # Propagate to lattice gradient:
             ions.lattice.grad += radial_grad ^ self.stress_kernel
+            # Extra volume stress for n_core (not multiplied by n unlike Vloc and rho):
+            n_core_volume_term = (ions.n_core_tilde.grad ^ ions.n_core_tilde).sum()
+            ions.lattice.grad -= n_core_volume_term * torch.eye(3, device=rc.device)
 
     def get_structure_factor(self) -> torch.Tensor:
         """Compute structure factor."""
@@ -229,30 +239,31 @@ class _LocalTerms:
 
 
 def collect_ps_matrix(self: ions.Ions, n_spinor: int) -> None:
-    """Collect pseudopotential matrices across species and atoms.
-    Initializes `D_all`."""
+    """Collect pseudopotential matrix `D_all` across species and atoms."""
     n_proj = self.n_projectors * n_spinor
     self.D_all = torch.zeros((n_proj, n_proj), device=rc.device, dtype=torch.complex128)
     i_proj_start = 0
     for i_ps, ps in enumerate(self.pseudopotentials):
-        D_nlms = ps.pqn_beta.expand_matrix(ps.D, n_spinor)
+        D_nlms = ps.pqn_beta.expand_m_s(ps.D, n_spinor, "D")
         n_proj_atom = D_nlms.shape[0]
+        n_atoms = self.n_ions_type[i_ps]
+        proj_slice = slice(i_proj_start, i_proj_start + n_atoms * n_proj_atom)
+        i_proj_start = proj_slice.stop
         # Set diagonal block for each atom:
-        for i_atom in range(self.n_ions_type[i_ps]):
-            i_proj_stop = i_proj_start + n_proj_atom
-            slice_cur = slice(i_proj_start, i_proj_stop)
-            self.D_all[slice_cur, slice_cur] = D_nlms
-            i_proj_start = i_proj_stop
+        shape = (n_atoms, n_proj_atom, n_atoms, n_proj_atom)
+        block = self.D_all[proj_slice, proj_slice].view(shape)
+        block.diagonal(dim1=0, dim2=2).copy_(D_nlms[..., None])
 
 
-def _update_pulay(ions: ions.Ions, basis: dft.electrons.Basis) -> float:
+def _update_pulay(ions: ions.Ions, basis: dft.electrons.Basis) -> torch.Tensor:
     "Update `ions.dEtot_drho_basis` and return Pulay correction."
     ions.dEtot_drho_basis = sum(
         n_ions_i * ps.dE_drho_basis(basis.ke_cutoff)
         for n_ions_i, ps in zip(ions.n_ions_type, ions.pseudopotentials)
     )
-    return (
+    return torch.tensor(
         ions.dEtot_drho_basis
         * (basis.n_ideal - basis.n_avg_weighted)
-        / basis.lattice.volume
+        / basis.lattice.volume,
+        device=rc.device,
     )

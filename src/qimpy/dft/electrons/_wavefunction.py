@@ -1,19 +1,28 @@
 from __future__ import annotations
-from typing import Optional
 
 import torch
+import torch.distributed as dist
 
 from qimpy import rc
 from qimpy.io import CheckpointPath
 from qimpy.mpi import TaskDivision
 from qimpy.algorithms import Gradable
 from qimpy.math import abs_squared
+from ..ions import PseudoQuantumNumbers
 from . import Basis
 from ._wavefunction_init import _randomize, _randomize_selected
 from ._wavefunction_split import _split_bands, _split_basis
 from ._wavefunction_arithmetic import _mul, _imul, _add, _iadd, _sub, _isub
 from ._wavefunction_slice import _getitem, _setitem, _cat
-from ._wavefunction_dot import _norm, _dot, _dot_O, _overlap, _matmul, _orthonormalize
+from ._wavefunction_dot import (
+    _norm,
+    _dot,
+    _dot_O,
+    _overlap,
+    _overlap_inv,
+    _matmul,
+    _orthonormalize,
+)
 
 
 class Wavefunction(Gradable["Wavefunction"]):
@@ -28,19 +37,19 @@ class Wavefunction(Gradable["Wavefunction"]):
     #: (n_spins x nk x (n_spinor*n_projectors) x n_bands)
     #: Access this using property `proj` instead, which takes care of
     #: automatically calculating and invalidating this when necessary.
-    _proj: Optional[torch.Tensor]
+    _proj: torch.Tensor | None
     _proj_version: int  #: `Ions.beta_version` for which `_proj` is valid
 
     #: If present, wavefunctions are split along bands instead of
     #: along the 'home position' of split along basis.
-    band_division: Optional[TaskDivision]
+    band_division: TaskDivision | None
 
     def __init__(
         self,
         basis: Basis,
         *,
-        coeff: Optional[torch.Tensor] = None,
-        band_division: Optional[TaskDivision] = None,
+        coeff: torch.Tensor | None = None,
+        band_division: TaskDivision | None = None,
         n_bands: int = 0,
         n_spins: int = 0,
         n_spinor: int = 0,
@@ -232,7 +241,8 @@ class Wavefunction(Gradable["Wavefunction"]):
             result = (coeff_sq @ basis.real.Gweight_mine).sum(dim=-1)
         else:
             result = coeff_sq.sum(dim=(-2, -1))
-        basis.allreduce_in_place(result)
+        if basis.group.size() > 1:
+            dist.all_reduce(result, group=basis.group)
         return result.sqrt()
 
     def band_ke(self: Wavefunction) -> torch.Tensor:
@@ -243,7 +253,8 @@ class Wavefunction(Gradable["Wavefunction"]):
         if basis.real_wavefunctions:
             ke *= basis.real.Gweight_mine
         result = torch.einsum("skbxg, kg -> skb", abs_squared(self.coeff), ke)
-        basis.allreduce_in_place(result)
+        if basis.group.size() > 1:
+            dist.all_reduce(result, group=basis.group)
         return result
 
     def band_spin(self: Wavefunction) -> torch.Tensor:
@@ -251,15 +262,20 @@ class Wavefunction(Gradable["Wavefunction"]):
         Result dimensions are 3 x 1 x nk x n_bands."""
         assert not self.band_division
         assert self.spinorial
-        rho_s = torch.einsum("skbxg, skbyg -> skbxy", self.coeff, self.coeff.conj())
-        self.basis.allreduce_in_place(rho_s)
-        return torch.cat(
-            (
-                2.0 * rho_s[..., 1, 0].real,  # Sx
-                2.0 * rho_s[..., 1, 0].imag,  # Sy
-                rho_s[..., 0, 0].real - rho_s[..., 1, 1].real,  # Sz
-            )
-        )  # Convert spin density matrix per band (rho_s) to spin vector per band
+        PAULI = PseudoQuantumNumbers.PAULI()[1:]
+        result = torch.einsum(
+            "dyx, skbxg, skbyg -> dskb", PAULI, self.coeff, self.coeff.conj()
+        ).real
+        if self.basis.group.size() > 1:
+            result = result.contiguous()
+            dist.all_reduce(result, group=self.basis.group)
+        if (augmentation := self.basis.ions.augmentation) is not None:
+            beta_C = self.proj
+            aug = torch.einsum(
+                "skib, dij, skjb -> dskb", beta_C.conj(), augmentation.q_spin, beta_C
+            ).real
+            result += aug
+        return result
 
     def constrain(self: Wavefunction) -> None:
         """Enforce basis constraints on wavefunction coefficients.
@@ -283,6 +299,7 @@ class Wavefunction(Gradable["Wavefunction"]):
     dot = _dot  # bare dot product
     __xor__ = _dot  # convenient shorthand C1 ^ C2 for dot product
     overlap = _overlap  # apply overlap operator to wavefunction
+    overlap_inv = _overlap_inv  # apply inverse overlap operator to wavefunction
     matmul = _matmul  # transform by a matrix in band space
     __matmul__ = _matmul  # shorthand C @ M for matmul
     orthonormalize = _orthonormalize

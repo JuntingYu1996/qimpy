@@ -61,7 +61,7 @@ def accum_norm_(
     assert f.shape == x.shape[:stop_dim]
     assert f.shape[:start_dim] == out.shape[:start_dim]
     assert x.shape[stop_dim:] == out.shape[start_dim:]
-    f_np = f.cpu().numpy()
+    f_np = rc.to_np(f)
     for index_in in np.argwhere(f_np):
         index = tuple(index_in)
         f_cur = f_np[index]  # this is a scalar
@@ -97,7 +97,7 @@ def accum_prod_(
     assert f.shape[:start_dim] == out.shape[:start_dim]
     assert x.shape[stop_dim:] == out.shape[start_dim:]
     assert x.shape == y.shape
-    f_np = f.cpu().numpy()
+    f_np = rc.to_np(f)
     for index_in in np.argwhere(f_np):
         index = tuple(index_in)
         f_cur = f_np[index]  # this is a scalar
@@ -169,15 +169,9 @@ def eighg(
     V : torch.Tensor
         Eigenvectors (same shape as H and O)
     """
-    # Start orthogonoalization:
-    rc.compute_stream_wait_current()
-    with rc.compute_stream_context():
-        U = ortho_matrix(O, use_cholesky)
-    # Finish pending communication on H (if any)
-    Hresult = H.wait()
-    # Finish orthogonalization:
-    rc.current_stream_wait_compute()
-    # Diagonalize:
-    E, V = torch.linalg.eigh(dagger(U) @ (Hresult @ U))
+    # Orthogonalize:
+    U = ortho_matrix(O, use_cholesky)
+    # Diagonalize (after finishing any pending communication on H):
+    E, V = torch.linalg.eigh(dagger(U) @ (H.wait() @ U))
     V = U @ V  # transform eigenvectors back to original basis
     return E, V

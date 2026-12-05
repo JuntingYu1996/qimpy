@@ -1,6 +1,6 @@
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
-from qimpy.io import InvalidInputException
+from qimpy.io import Unit, InvalidInputException
 
 
 class DielectricProperty(NamedTuple):
@@ -19,10 +19,23 @@ DIELECTRIC_PROPERTIES: dict[str, DielectricProperty] = {
 }
 
 
+class IonProperty(NamedTuple):
+    """Ion properties used in Linear and Nonlinear fluid models."""
+
+    Z: float  #: Charge on ion
+    Rhs: float  #: Hard-sphere radius of ion (to set packing limit)
+
+
+ION_PROPERTIES: dict[str, IonProperty] = {
+    "Na+": IonProperty(Z=+1.0, Rhs=1.16 * Unit.MAP["Angstrom"]),
+    "Cl-": IonProperty(Z=-1.0, Rhs=1.67 * Unit.MAP["Angstrom"]),
+}
+
+
 def set_solvent_properties(
     solvent: str,
     property_map: dict[str, NamedTuple],
-    specified_values: dict[str, Optional[float]],
+    specified_values: dict[str, float | None],
     model,
 ) -> None:
     """Merge default and specified solvent properties/parameters.
@@ -33,7 +46,7 @@ def set_solvent_properties(
     if solvent:
         if solvent not in property_map:
             raise InvalidInputException(
-                f"{solvent = } not parameterized for {model.__class__.__name__}."
+                f"{solvent=} not parameterized for {model.__class__.__name__}."
                 f" Available options: {', '.join(property_map.keys())}"
             )
         defaults = property_map[solvent]

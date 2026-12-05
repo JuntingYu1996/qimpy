@@ -1,12 +1,11 @@
 from typing import Sequence
 
-import numpy as np
 import torch
+import torch.distributed as dist
 import pytest
 
-from qimpy import rc, MPI
+from qimpy import rc
 from qimpy.io import CheckpointPath, log_config
-from qimpy.mpi import BufferView
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from qimpy.grid import Grid, FieldR
@@ -30,7 +29,7 @@ class RandomFunction(Minimize[FieldR]):  # type: ignore
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
         super().__init__(
-            comm=rc.comm,
+            group=dist.group.WORLD,
             checkpoint_in=checkpoint_in,
             name="TestMinimize",
             n_iterations=100,
@@ -45,7 +44,7 @@ class RandomFunction(Minimize[FieldR]):  # type: ignore
             lattice=lattice,
             symmetries=symmetries,
             shape=(n_dim, 1, 1),
-            comm=rc.comm,
+            group=dist.group.WORLD,
         )
         self.grid = grid
         self.i0slice = slice(grid.split0.i_start, grid.split0.i_stop)
@@ -67,7 +66,6 @@ class RandomFunction(Minimize[FieldR]):  # type: ignore
         # Preconditioner (inexact inverse):
         Kreg = 0.1 * (M_all[0] ** 2).sum() * torch.eye(n_dim, device=rc.device)
         self.K = torch.linalg.inv(Kreg + M_all[0].T @ M_all[0])[:, self.i0slice]
-        self.K *= grid.dV  # include integration weights in preconditioner
 
     def step(self, direction: FieldR, step_size: float) -> None:
         self.x += step_size * direction
@@ -78,25 +76,26 @@ class RandomFunction(Minimize[FieldR]):  # type: ignore
             self.x.data.requires_grad = True
             self.x.data.grad = None
 
-        E = torch.tensor(self.E0, device=rc.device)
+        E = 0.0
         for i_M, M in enumerate(self.M):
             v = M @ (self.x - self.x0).data.flatten()  # partial results, full array
-            rc.current_stream_synchronize()
-            self.comm.Allreduce(MPI.IN_PLACE, BufferView(v), MPI.SUM)
-            E += (v**2).sum() ** (i_M + 1) * grid.dV
-        state.energy["E"] = E.item()
+            with torch.no_grad():
+                dist.all_reduce(v, group=self.group)
+            E += (v**2).sum() ** (i_M + 1)
+        state.energy["E"] = self.E0 + E.detach() * grid.dV
 
         if not energy_only:
             E.backward()
             E_x = self.x.data.grad
             # Apply preconditioner:
             K_E_x = self.K @ E_x.flatten()  # partial results, full array
-            self.comm.Allreduce(MPI.IN_PLACE, BufferView(K_E_x), MPI.SUM)
+            with torch.no_grad():
+                dist.all_reduce(K_E_x, group=self.group)
             K_E_x = K_E_x.view(grid.shape)[self.i0slice]  # full results, partial array
             # Convert to fields:
             state.gradient = FieldR(grid, data=E_x)
             state.K_gradient = FieldR(grid, data=K_E_x)
-            state.extra = [np.sqrt(state.gradient.vdot(state.K_gradient))]
+            state.extra = state.gradient.vdot(state.K_gradient).sqrt()[None]
             self.x.data.requires_grad = False
 
     def random_direction(self) -> FieldR:

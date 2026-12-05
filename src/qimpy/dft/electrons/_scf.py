@@ -1,13 +1,15 @@
 from __future__ import annotations
-from typing import Optional, Sequence
+import os
 
 import torch
+import torch.distributed as dist
 
-from qimpy import dft, Energy, MPI
+from qimpy import dft, Energy
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.mpi import globalreduce
 from qimpy.algorithms import Pulay
 from qimpy.grid import FieldH
+from qimpy.profiler import StopWatch
 
 
 class SCF(Pulay[FieldH]):
@@ -16,7 +18,7 @@ class SCF(Pulay[FieldH]):
     mix_fraction_mag: float  #: Mix-fraction for magnetization
     q_kerker: float  #: Kerker-mixing wavevector
     q_metric: float  #: Wavevector controlling reciprocal-space metric
-    q_kappa: Optional[float]  #: Debye wavevector (automatic if None)
+    q_kappa: float | None  #: Debye wavevector (automatic if None)
     n_eig_steps: int  #: Number of eigenvalue steps per cycle
     eig_threshold: float  #: Eigenvalue convergence threshold
     mix_density: bool  #: Mix density if True, else mix potential
@@ -27,7 +29,7 @@ class SCF(Pulay[FieldH]):
     def __init__(
         self,
         *,
-        comm: MPI.Comm,
+        group: dist.ProcessGroup,
         checkpoint_in: CheckpointPath = CheckpointPath(),
         n_iterations: int = 50,
         energy_threshold: float = 1e-8,
@@ -38,7 +40,7 @@ class SCF(Pulay[FieldH]):
         mix_fraction_mag: float = 1.5,
         q_kerker: float = 0.8,
         q_metric: float = 0.8,
-        q_kappa: Optional[float] = None,
+        q_kappa: float | None = None,
         n_eig_steps: int = 2,
         eig_threshold: float = 1e-8,
         mix_density: bool = True,
@@ -81,7 +83,7 @@ class SCF(Pulay[FieldH]):
             :yaml:`Characteristic wavevector controlling Pulay metric.`
         q_kappa
             :yaml:`Long-range cutoff wavevector for grand-canonical SCF.`
-            If unspecified, set based on Debye screening length.
+            If unspecified, regularize with minimum non-zero G-vector instead.
         n_eig_steps
             :yaml:`Number of inner eigenvalue iterations for each SCF cycle.`
         eig_threshold
@@ -100,7 +102,7 @@ class SCF(Pulay[FieldH]):
         self.eig_threshold = float(eig_threshold)
         self.mix_density = mix_density
         super().__init__(
-            comm=comm,
+            group=group,
             name="SCF",
             checkpoint_in=checkpoint_in,
             n_iterations=n_iterations,
@@ -111,6 +113,10 @@ class SCF(Pulay[FieldH]):
             n_history=int(n_history),
             mix_fraction=mix_fraction,
         )
+
+        # Profiling controls (useful when optimizing electron operator implementations):
+        self._profile_scf_only = os.environ.get("QIMPY_PROFILE_SCF_ONLY", "0") != "0"
+        self._profile_scf_cycle = int(os.environ.get("QIMPY_PROFILE_SCF_CYCLE", "0"))
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
@@ -139,7 +145,7 @@ class SCF(Pulay[FieldH]):
         iG = grid.get_mesh("H").to(torch.double)  # half-space
         Gsq = ((iG @ grid.lattice.Gbasis.T) ** 2).sum(dim=-1)
         # --- regularize Gsq by q_kappa or min(G!=0) as appropriate
-        Gsq_min = globalreduce.min(Gsq[Gsq > 0.0], self.comm)
+        Gsq_min = globalreduce.min(Gsq[Gsq > 0.0], self.group)
         q_kappa_sq = 0.0 if (self.q_kappa is None) else (self.q_kappa**2)
         Gsq_reg = (Gsq + q_kappa_sq) if q_kappa_sq else torch.clamp(Gsq, min=Gsq_min)
         # --- compute kernels
@@ -151,11 +157,10 @@ class SCF(Pulay[FieldH]):
             if self.mix_density
             else Gsq_reg / (Gsq_reg + q_metric_sq)
         )
-        self.K_metric *= grid.lattice.volume * grid.weight2H  # integration weight
         # Initialize electronic energy for current state:
         system.electrons.update(system)
 
-    def cycle(self, dEprev: float) -> Sequence[float]:
+    def cycle(self, dEprev: float) -> torch.Tensor:
         electrons = self.system.electrons
         eig_prev = electrons.eig[..., : electrons.fillings.n_bands]
         eig_threshold_inner = min(1e-6, 0.1 * abs(dEprev))
@@ -166,8 +171,19 @@ class SCF(Pulay[FieldH]):
         # Compute eigenvalue difference for extra convergence threshold:
         eig_cur = electrons.eig[..., : electrons.fillings.n_bands]
         deig = (eig_cur - eig_prev).abs()
-        deig_max = globalreduce.max(deig, electrons.comm)
-        return [deig_max]
+        deig_max = globalreduce.max(deig, electrons.group)
+        return deig_max[None]
+
+    def report(self, i_iter: int) -> None:
+        if self._profile_scf_only:  # Stopwatch only after SCF 0 (of final ionic step)
+            StopWatch._process_events()
+            StopWatch._stats.clear()
+        if i_iter_profile := self._profile_scf_cycle:
+            # Markers for detailed cuda profiling of a single SCF cycle:
+            if i_iter == i_iter_profile:
+                torch.cuda.nvtx.range_push("SCFn")
+            if i_iter == i_iter_profile:
+                torch.cuda.nvtx.range_pop()
 
     @property
     def energy(self) -> Energy:
@@ -188,6 +204,8 @@ class SCF(Pulay[FieldH]):
             electrons.update_potential(self.system)
         else:
             electrons.n_tilde.grad = v
+            if (augmentation := self.system.ions.augmentation) is not None:
+                augmentation.density_grad(v)
 
     def precondition(self, v: FieldH) -> FieldH:
         result = v.convolve(self.K_kerker)

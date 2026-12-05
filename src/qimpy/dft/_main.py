@@ -16,7 +16,7 @@ def main():
 
     :code:`mpirun [mpi-options] python -m qimpy.dft -i INPUT_FILE [qimpy-options]`
 
-    Command-line parameters (obtained using :code:`python -m qimpy.run -h`):
+    Command-line parameters (obtained using :code:`python -m qimpy.dft -h`):
 
     .. code-block:: bash
 
@@ -74,7 +74,7 @@ def main():
 
         parser = ArgumentParser(
             add_help=False,
-            prog="python -m qimpy.run",
+            prog="python -m qimpy.dft",
             description="Run a QimPy calculation from an input file",
         )
         # --- mutually-exclusive group of help, version or input file
@@ -197,11 +197,12 @@ def main():
         input_dict = io.dict.remove_units(input_dict)  # Remove units
 
     # Initialize system with input parameters:
-    system = System(process_grid_shape=args.process_grid, **input_dict)
+    system = System(process_grid_shape=tuple(args.process_grid), **input_dict)
 
     # Dry-run bypass:
     if args.dry_run:
         log.info("Dry run initialization successful: input is valid.")
+        rc.free()
         rc.report_end()
         StopWatch.print_stats()
         exit()
@@ -210,5 +211,6 @@ def main():
     system.run()
 
     # Report timings:
+    rc.free()
     rc.report_end()
     StopWatch.print_stats()

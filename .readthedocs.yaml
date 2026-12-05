@@ -1,15 +1,18 @@
 # Configuration for website and doc generation on RTD
 version: 2
 
-build:
-  os: ubuntu-22.04
-  tools:
-    python: "mambaforge-22.9"
+sphinx:
+  configuration: docs/source/conf.py
 
-conda:
-  environment: environment.yml
+build:
+  os: ubuntu-lts-latest
+  tools:
+    python: "3.14"
 
 python:
   install:
-    - method: setuptools
+    - requirements: docs/requirements.txt
+    - method: pip
       path: .
+      extra_requirements:
+        - transport
